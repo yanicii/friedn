@@ -60,7 +60,7 @@ No data is ever written to the NFC tag — it is used purely as a unique identif
 - **Tap to toggle** — scan your tag to switch blocking on or off
 - **Timer mode** — block apps automatically for a set duration (e.g. focus for two hours)
 - **Overlay lock screen** — a lock screen appears when you try to open a blocked app
-- **Reboot-safe** — blocking persists across device restarts
+- **Restart behavior** — rebooting ends active blocking and keeps your setup
 - **Fully local** — no account, no backend, no tracking
 
 ## Privacy
@@ -80,10 +80,8 @@ friedn requires several sensitive Android permissions, each tied directly to its
 | `NFC` | Read the registered NFC tag used to toggle blocking |
 | Accessibility Service | Detect when a blocked app is launched |
 | `SYSTEM_ALERT_WINDOW` | Display the lock screen overlay over blocked apps |
-| `QUERY_ALL_PACKAGES` | List installed apps so you can choose which to block |
-| `PACKAGE_USAGE_STATS` | Monitor which app is in the foreground |
 | `FOREGROUND_SERVICE` | Keep blocking active reliably in the background |
-| `RECEIVE_BOOT_COMPLETED` | Re-enable blocking after a device reboot |
+| `RECEIVE_BOOT_COMPLETED` | Clear active blocking after a device reboot |
 | `POST_NOTIFICATIONS` | Show the foreground-service notification |
 
 ## Getting Started
@@ -125,7 +123,7 @@ keyAlias=<alias>
 storeFile=<path-to-keystore.jks>
 ```
 
-If `key.properties` is absent, the build falls back to debug signing so `flutter run --release` still works.
+For tagged GitHub releases, configure the repository Actions secrets `ANDROID_KEYSTORE_BASE64` (the base64-encoded release keystore), `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`, and `ANDROID_STORE_PASSWORD`. Reuse the same signing key for every APK update. Release builds require signing credentials.
 
 > Publishing to the Google Play Store involves additional steps (permission declaration forms, privacy policy, store assets). See **[docs/PUBLISH.md](docs/PUBLISH.md)**.
 

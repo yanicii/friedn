@@ -5,10 +5,13 @@ class BlockingSession {
   final int? endTime; // Unix timestamp in milliseconds (null if still active)
   final List<String> blockedApps; // Package names of apps blocked during this session
 
+  final Map<String, int> appStartTimes;
+
   BlockingSession({
     required this.startTime,
     this.endTime,
     required this.blockedApps,
+    this.appStartTimes = const {},
   });
 
   int get durationMinutes {
@@ -20,12 +23,14 @@ class BlockingSession {
         'startTime': startTime,
         'endTime': endTime,
         'blockedApps': blockedApps,
+        if (appStartTimes.isNotEmpty) 'appStartTimes': appStartTimes,
       };
 
   factory BlockingSession.fromJson(Map<String, dynamic> json) => BlockingSession(
         startTime: json['startTime'] as int,
         endTime: json['endTime'] as int?,
         blockedApps: List<String>.from(json['blockedApps'] as List),
+        appStartTimes: Map<String, int>.from(json['appStartTimes'] as Map? ?? {}),
       );
 
   static String encodeList(List<BlockingSession> sessions) {

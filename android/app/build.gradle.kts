@@ -1,5 +1,4 @@
 import java.util.Properties
-import java.io.FileInputStream
 
 plugins {
     id("com.android.application")
@@ -11,8 +10,11 @@ plugins {
 val keystoreProperties = Properties()
 val keystorePropertiesFile = rootProject.file("key.properties")
 if (keystorePropertiesFile.exists()) {
-    keystoreProperties.load(FileInputStream(keystorePropertiesFile))
+    keystorePropertiesFile.inputStream().use { keystoreProperties.load(it) }
 }
+
+fun signingValue(property: String, environment: String): String? =
+    System.getenv(environment) ?: keystoreProperties.getProperty(property)
 
 android {
     namespace = "com.friedn.friedn"
@@ -38,21 +40,28 @@ android {
 
     signingConfigs {
         create("release") {
-            keyAlias = keystoreProperties.getProperty("keyAlias")
-            keyPassword = keystoreProperties.getProperty("keyPassword")
-            storeFile = keystoreProperties.getProperty("storeFile")?.let(::file)
-            storePassword = keystoreProperties.getProperty("storePassword")
+            keyAlias = signingValue("keyAlias", "ANDROID_KEY_ALIAS")
+            keyPassword = signingValue("keyPassword", "ANDROID_KEY_PASSWORD")
+            storeFile = signingValue("storeFile", "ANDROID_KEYSTORE_PATH")?.let(::file)
+            storePassword = signingValue("storePassword", "ANDROID_STORE_PASSWORD")
         }
     }
 
     buildTypes {
         release {
-            signingConfig = if (keystorePropertiesFile.exists()) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
-            }
+            signingConfig = signingConfigs.getByName("release")
         }
+    }
+}
+
+val releaseSigning = android.signingConfigs.getByName("release")
+val hasReleaseCredentials = releaseSigning.storeFile != null &&
+    listOf(releaseSigning.storePassword, releaseSigning.keyAlias, releaseSigning.keyPassword)
+        .all { !it.isNullOrEmpty() }
+
+tasks.matching { it.name == "preReleaseBuild" }.configureEach {
+    doFirst {
+        check(hasReleaseCredentials) { "Release signing credentials are required. See README.md." }
     }
 }
 

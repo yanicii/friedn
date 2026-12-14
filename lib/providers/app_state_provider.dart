@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 import '../models/app_info.dart';
 import '../models/blocking_session.dart';
@@ -19,6 +18,16 @@ class AppStateProvider with ChangeNotifier {
   // Stats tracking
   List<BlockingSession> _blockingSessions = [];
   int? _currentSessionStart;
+
+  Map<String, int> _appStartTimes = {};
+  Future<void> _pending = Future.value();
+
+  // Serialize scans, lifecycle refreshes and timer callbacks across async writes.
+  Future<void> _serialize(Future<void> Function() action) {
+    final next = _pending.then((_) => action());
+    _pending = next.catchError((Object _) {});
+    return next;
+  }
 
   // Permission states
   bool _isNfcAvailable = false;
@@ -57,7 +66,7 @@ class AppStateProvider with ChangeNotifier {
       _isOverlayPermissionGranted &&
       _blockedApps.isNotEmpty;
 
-  Future<void> init() async {
+  Future<void> init() => _serialize(() async {
     _isLoading = true;
     notifyListeners();
 
@@ -66,21 +75,24 @@ class AppStateProvider with ChangeNotifier {
     await _loadInstalledApps();
     _loadBlockingSessions();
     _registeredTagId = StorageService.getRegisteredTagId();
-    _isBlockingEnabled = await NativeService.isBlockingEnabled();
-    _blockingEndTime = await NativeService.getBlockingEndTime();
-
-    // Start timer check if blocking is enabled with a timer
-    if (_isBlockingEnabled && hasActiveTimer) {
-      _startTimerCheck();
-    }
+    await _syncBlockingState();
 
     _isLoading = false;
     notifyListeners();
+  });
+
+  @override
+  void dispose() {
+    _stopTimerCheck();
+    super.dispose();
   }
 
   void _loadBlockingSessions() {
     _blockingSessions = StorageService.getBlockingSessions();
     _currentSessionStart = StorageService.getCurrentSessionStart();
+    if (_currentSessionStart != null) {
+      _appStartTimes = StorageService.getAppStartTimes(_currentSessionStart!);
+    }
   }
 
   void _startTimerCheck() {
@@ -100,33 +112,49 @@ class AppStateProvider with ChangeNotifier {
     if (_blockingEndTime == null) return;
     if (DateTime.now().millisecondsSinceEpoch >= _blockingEndTime!) {
       // Timer expired, disable blocking
-      await setBlockingEnabled(false);
-      await clearBlockingEndTime();
+      await _serialize(_syncBlockingState);
+      notifyListeners();
     }
   }
 
   Future<void> _loadPermissionStates() async {
     _isNfcAvailable = await NativeService.isNfcAvailable();
     _isNfcEnabled = await NativeService.isNfcEnabled();
-    _isAccessibilityEnabled = await NativeService.isAccessibilityServiceEnabled();
-    _isOverlayPermissionGranted = await NativeService.isOverlayPermissionGranted();
+    _isAccessibilityEnabled =
+        await NativeService.isAccessibilityServiceEnabled();
+    _isOverlayPermissionGranted =
+        await NativeService.isOverlayPermissionGranted();
   }
 
-  Future<void> refreshPermissionStates() async {
+  Future<void> refreshPermissionStates() => _serialize(() async {
     await _loadPermissionStates();
-    // Also refresh blocking enabled state (may have changed from lock screen)
-    _isBlockingEnabled = await NativeService.isBlockingEnabled();
-    _blockingEndTime = await NativeService.getBlockingEndTime();
-
-    // Update timer check based on current state
-    if (_isBlockingEnabled && hasActiveTimer) {
-      if (_timerCheckTimer == null) {
-        _startTimerCheck();
-      }
-    } else {
-      _stopTimerCheck();
-    }
+    await _syncBlockingState();
     notifyListeners();
+  });
+
+  Future<void> _syncBlockingState() async {
+    var state = await NativeService.getBlockingState();
+    _isBlockingEnabled = state.enabled;
+    _blockingEndTime = state.endTime;
+    final deadline = _blockingEndTime ?? StorageService.getBlockingEndTime();
+    if (_isBlockingEnabled && _blockingEndTime != null && !hasActiveTimer) {
+      await NativeService.setBlockingEnabled(false);
+      state = await NativeService.getBlockingState();
+      _isBlockingEnabled = state.enabled;
+    }
+    if (!_isBlockingEnabled) {
+      _stopTimerCheck();
+      if (_currentSessionStart != null) {
+        final stoppedAt = state.stoppedAt;
+        final now = DateTime.now().millisecondsSinceEpoch;
+        await _endBlockingSession(
+          stoppedAt ?? (deadline != null && deadline < now ? deadline : now),
+        );
+      }
+      if (deadline != null) await _clearBlockingEndTime();
+    } else if (hasActiveTimer && _timerCheckTimer == null) {
+      _startTimerCheck();
+    }
   }
 
   Future<void> _loadBlockedApps() async {
@@ -154,107 +182,141 @@ class AppStateProvider with ChangeNotifier {
       );
     }).toList();
 
-    _installedApps.sort((a, b) => a.appName.toLowerCase().compareTo(b.appName.toLowerCase()));
+    _installedApps.sort(
+      (a, b) => a.appName.toLowerCase().compareTo(b.appName.toLowerCase()),
+    );
   }
 
-  Future<void> toggleAppBlocked(String packageName) async {
-    final index = _installedApps.indexWhere((app) => app.packageName == packageName);
+  Future<void> toggleAppBlocked(String packageName) => _serialize(() async {
+    final index = _installedApps.indexWhere(
+      (app) => app.packageName == packageName,
+    );
     if (index != -1) {
+      if (_isBlockingEnabled && _installedApps[index].isBlocked) return;
       _installedApps[index].isBlocked = !_installedApps[index].isBlocked;
 
       if (_installedApps[index].isBlocked) {
         _blockedApps.add(packageName);
+        _recordAppStart(packageName);
       } else {
         _blockedApps.remove(packageName);
       }
 
-      await StorageService.setBlockedApps(_blockedApps);
-      await NativeService.setBlockedApps(_blockedApps);
+      await _saveBlockedApps();
       notifyListeners();
     }
-  }
+  });
 
-  Future<void> selectAllApps() async {
+  Future<void> selectAllApps() => _serialize(() async {
     for (final app in _installedApps) {
       if (!app.isBlocked) {
         app.isBlocked = true;
         _blockedApps.add(app.packageName);
+        _recordAppStart(app.packageName);
       }
+    }
+    await _saveBlockedApps();
+    notifyListeners();
+  });
+
+  void _recordAppStart(String packageName) {
+    if (_currentSessionStart != null) {
+      _appStartTimes[packageName] = DateTime.now().millisecondsSinceEpoch;
+    }
+  }
+
+  Future<void> _saveBlockedApps() async {
+    if (_currentSessionStart != null) {
+      await StorageService.setAppStartTimes(
+        _currentSessionStart!,
+        _appStartTimes,
+      );
     }
     await StorageService.setBlockedApps(_blockedApps);
     await NativeService.setBlockedApps(_blockedApps);
-    notifyListeners();
   }
 
-  Future<void> clearAllApps() async {
+  Future<void> clearAllApps() => _serialize(() async {
+    if (_isBlockingEnabled) return;
     for (final app in _installedApps) {
       app.isBlocked = false;
     }
     _blockedApps.clear();
-    await StorageService.setBlockedApps(_blockedApps);
-    await NativeService.setBlockedApps(_blockedApps);
+    await _saveBlockedApps();
     notifyListeners();
-  }
+  });
 
-  Future<void> registerNfcTag(String tagId) async {
+  Future<void> registerNfcTag(String tagId) => _serialize(() async {
+    if (_isBlockingEnabled) return;
     _registeredTagId = tagId;
     await StorageService.setRegisteredTagId(tagId);
     await NativeService.setRegisteredNfcTagId(tagId);
     notifyListeners();
-  }
+  });
 
-  Future<void> clearRegisteredTag() async {
+  Future<void> clearRegisteredTag() => _serialize(() async {
+    if (_isBlockingEnabled) return;
     _registeredTagId = null;
     await StorageService.setRegisteredTagId(null);
     await NativeService.setRegisteredNfcTagId(null);
     notifyListeners();
-  }
+  });
 
-  Future<void> setBlockingEnabled(bool enabled) async {
-    if (enabled && !_isBlockingEnabled) {
+  Future<void> setBlockingEnabled(bool enabled) => _serialize(() async {
+    if (enabled == _isBlockingEnabled) return;
+    if (enabled) {
       // Starting a new session
       await _startBlockingSession();
-    } else if (!enabled && _isBlockingEnabled) {
-      // Ending a session
-      await _endBlockingSession();
     }
 
     _isBlockingEnabled = enabled;
     await NativeService.setBlockingEnabled(enabled);
     if (!enabled) {
       _stopTimerCheck();
-      await clearBlockingEndTime();
+      await _endBlockingSession(
+        (await NativeService.getBlockingState()).stoppedAt ??
+            DateTime.now().millisecondsSinceEpoch,
+      );
+      await _clearBlockingEndTime();
     } else if (hasActiveTimer) {
       _startTimerCheck();
     }
     notifyListeners();
-  }
+  });
 
-  Future<void> setBlockingWithTimer(Duration duration) async {
+  Future<void> setBlockingWithTimer(Duration duration) => _serialize(() async {
+    if (_isBlockingEnabled) return;
     // Start a new session
     await _startBlockingSession();
 
-    final endTime = DateTime.now().millisecondsSinceEpoch + duration.inMilliseconds;
+    final endTime =
+        DateTime.now().millisecondsSinceEpoch + duration.inMilliseconds;
     _blockingEndTime = endTime;
     await StorageService.setBlockingEndTime(endTime);
-    await NativeService.setBlockingEndTime(endTime);
     _isBlockingEnabled = true;
-    await NativeService.setBlockingEnabled(true);
+    await NativeService.setBlockingEnabled(true, endTime: endTime);
     _startTimerCheck();
     notifyListeners();
-  }
+  });
 
   Future<void> _startBlockingSession() async {
+    _appStartTimes = {};
     _currentSessionStart = DateTime.now().millisecondsSinceEpoch;
     await StorageService.setCurrentSessionStart(_currentSessionStart);
   }
 
-  Future<void> _endBlockingSession() async {
+  Future<void> _endBlockingSession(int end) async {
     if (_currentSessionStart != null) {
       final session = BlockingSession(
         startTime: _currentSessionStart!,
-        endTime: DateTime.now().millisecondsSinceEpoch,
+        endTime: end < _currentSessionStart! ? _currentSessionStart : end,
+        appStartTimes: Map.of(_appStartTimes),
         blockedApps: List<String>.from(_blockedApps),
+      );
+      _blockingSessions.removeWhere(
+        (item) =>
+            item.startTime == session.startTime &&
+            item.endTime == session.endTime,
       );
       _blockingSessions.add(session);
       await StorageService.setBlockingSessions(_blockingSessions);
@@ -263,20 +325,25 @@ class AppStateProvider with ChangeNotifier {
     }
   }
 
-  Future<void> clearBlockingEndTime() async {
+  Future<void> _clearBlockingEndTime() async {
     _blockingEndTime = null;
     await StorageService.setBlockingEndTime(null);
-    await NativeService.setBlockingEndTime(null);
     _stopTimerCheck();
     notifyListeners();
   }
 
   BlockingStats getBlockingStats() {
     final now = DateTime.now();
-    final todayStart = DateTime(now.year, now.month, now.day).millisecondsSinceEpoch;
-    final weekStart = DateTime(now.year, now.month, now.day)
-        .subtract(Duration(days: now.weekday - 1))
-        .millisecondsSinceEpoch;
+    final todayStart = DateTime(
+      now.year,
+      now.month,
+      now.day,
+    ).millisecondsSinceEpoch;
+    final weekStart = DateTime(
+      now.year,
+      now.month,
+      now.day,
+    ).subtract(Duration(days: now.weekday - 1)).millisecondsSinceEpoch;
 
     int totalMinutes = 0;
     int weekMinutes = 0;
@@ -290,45 +357,62 @@ class AppStateProvider with ChangeNotifier {
 
       // Check if session overlaps with this week
       if (session.endTime != null && session.endTime! >= weekStart) {
-        final effectiveStart = session.startTime < weekStart ? weekStart : session.startTime;
-        final weekSessionMinutes = ((session.endTime! - effectiveStart) / 60000).floor();
+        final effectiveStart = session.startTime < weekStart
+            ? weekStart
+            : session.startTime;
+        final weekSessionMinutes = ((session.endTime! - effectiveStart) / 60000)
+            .floor();
         weekMinutes += weekSessionMinutes;
       }
 
       // Check if session overlaps with today
       if (session.endTime != null && session.endTime! >= todayStart) {
-        final effectiveStart = session.startTime < todayStart ? todayStart : session.startTime;
-        final todaySessionMinutes = ((session.endTime! - effectiveStart) / 60000).floor();
+        final effectiveStart = session.startTime < todayStart
+            ? todayStart
+            : session.startTime;
+        final todaySessionMinutes =
+            ((session.endTime! - effectiveStart) / 60000).floor();
         todayMinutes += todaySessionMinutes;
       }
 
       // Track per-app minutes
       for (final packageName in session.blockedApps) {
-        appMinutes[packageName] = (appMinutes[packageName] ?? 0) + sessionMinutes;
+        final start = session.appStartTimes[packageName] ?? session.startTime;
+        final minutes =
+            ((session.endTime ?? now.millisecondsSinceEpoch) - start) ~/ 60000;
+        appMinutes[packageName] =
+            (appMinutes[packageName] ?? 0) + (minutes < 0 ? 0 : minutes);
       }
     }
 
     // Add current active session if any
     if (_currentSessionStart != null) {
-      final currentMinutes = ((now.millisecondsSinceEpoch - _currentSessionStart!) / 60000).floor();
+      final currentMinutes =
+          ((now.millisecondsSinceEpoch - _currentSessionStart!) / 60000)
+              .floor();
       totalMinutes += currentMinutes;
 
       if (_currentSessionStart! >= weekStart) {
         weekMinutes += currentMinutes;
       } else {
-        final weekSessionMinutes = ((now.millisecondsSinceEpoch - weekStart) / 60000).floor();
+        final weekSessionMinutes =
+            ((now.millisecondsSinceEpoch - weekStart) / 60000).floor();
         weekMinutes += weekSessionMinutes;
       }
 
       if (_currentSessionStart! >= todayStart) {
         todayMinutes += currentMinutes;
       } else {
-        final todaySessionMinutes = ((now.millisecondsSinceEpoch - todayStart) / 60000).floor();
+        final todaySessionMinutes =
+            ((now.millisecondsSinceEpoch - todayStart) / 60000).floor();
         todayMinutes += todaySessionMinutes;
       }
 
       for (final packageName in _blockedApps) {
-        appMinutes[packageName] = (appMinutes[packageName] ?? 0) + currentMinutes;
+        final start = _appStartTimes[packageName] ?? _currentSessionStart!;
+        appMinutes[packageName] =
+            (appMinutes[packageName] ?? 0) +
+            ((now.millisecondsSinceEpoch - start) ~/ 60000);
       }
     }
 
@@ -338,7 +422,12 @@ class AppStateProvider with ChangeNotifier {
     final topApps = sortedApps.take(3).map((e) {
       final appInfo = _installedApps.firstWhere(
         (app) => app.packageName == e.key,
-        orElse: () => AppInfo(packageName: e.key, appName: e.key, icon: null, isBlocked: false),
+        orElse: () => AppInfo(
+          packageName: e.key,
+          appName: e.key,
+          icon: null,
+          isBlocked: false,
+        ),
       );
       return AppBlockStats(
         packageName: e.key,

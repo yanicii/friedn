@@ -112,7 +112,10 @@ class _NfcSetupScreenState extends State<NfcSetupScreen> with WidgetsBindingObse
                 const SizedBox(height: 24),
                 _buildNfcStatusCard(provider),
                 const SizedBox(height: 24),
-                _buildScanSection(),
+                if (provider.isBlockingEnabled)
+                  const Text('End your focus session to change the registered tag.')
+                else
+                  _buildScanSection(),
               ],
             ),
           );
@@ -154,7 +157,7 @@ class _NfcSetupScreenState extends State<NfcSetupScreen> with WidgetsBindingObse
               ),
               const SizedBox(height: 16),
               OutlinedButton.icon(
-                onPressed: () => _confirmClearTag(provider),
+                onPressed: provider.isBlockingEnabled ? null : () => _confirmClearTag(provider),
                 icon: const Icon(Icons.delete_outline, color: Colors.red),
                 label: const Text(
                   'Remove Tag',

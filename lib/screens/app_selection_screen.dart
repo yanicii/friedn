@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import '../models/app_info.dart';
 import '../providers/app_state_provider.dart';
 
 class AppSelectionScreen extends StatefulWidget {
@@ -158,7 +159,7 @@ class _AppSelectionScreenState extends State<AppSelectionScreen> {
     );
   }
 
-  Widget _buildAppTile(app, AppStateProvider provider) {
+  Widget _buildAppTile(AppInfo app, AppStateProvider provider) {
     final isLocked = provider.isBlockingEnabled;
     final canToggle = !isLocked || !app.isBlocked; // Can only add apps when locked, not remove
     final theme = Theme.of(context);

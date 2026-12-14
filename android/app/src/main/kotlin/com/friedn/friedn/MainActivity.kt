@@ -63,13 +63,6 @@ class MainActivity : FlutterActivity() {
                     startActivity(intent)
                     result.success(true)
                 }
-                "hasUsageStatsPermission" -> {
-                    result.success(hasUsageStatsPermission())
-                }
-                "requestUsageStatsPermission" -> {
-                    startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
-                    result.success(true)
-                }
                 "setBlockedApps" -> {
                     val apps = call.argument<List<String>>("apps") ?: emptyList()
                     AppBlockerService.setBlockedApps(this, apps.toSet())
@@ -77,11 +70,16 @@ class MainActivity : FlutterActivity() {
                 }
                 "setBlockingEnabled" -> {
                     val enabled = call.argument<Boolean>("enabled") ?: false
-                    AppBlockerService.setBlockingEnabled(this, enabled)
+                    val deadline = call.argument<Number>("endTime")?.toLong()
+                    AppBlockerService.setBlockingEnabled(this, enabled, deadline)
                     result.success(true)
                 }
-                "isBlockingEnabled" -> {
-                    result.success(AppBlockerService.isBlockingEnabled(this))
+                "getBlockingState" -> {
+                    result.success(mapOf(
+                        "enabled" to AppBlockerService.isBlockingEnabled(this),
+                        "endTime" to AppBlockerService.getBlockingEndTime(this),
+                        "stoppedAt" to AppBlockerService.getStoppedAt(this)
+                    ))
                 }
                 "setRegisteredNfcTagId" -> {
                     val tagId = call.argument<String>("tagId")
@@ -98,15 +96,6 @@ class MainActivity : FlutterActivity() {
                     val tagId = pendingNfcTagId
                     pendingNfcTagId = null // Clear after reading
                     result.success(tagId)
-                }
-                "setBlockingEndTime" -> {
-                    val endTime = call.argument<Number>("endTime")?.toLong()
-                    AppBlockerService.setBlockingEndTime(this, endTime)
-                    result.success(true)
-                }
-                "getBlockingEndTime" -> {
-                    val endTime = AppBlockerService.getBlockingEndTime(this)
-                    result.success(endTime)
                 }
                 else -> result.notImplemented()
             }
@@ -170,7 +159,6 @@ class MainActivity : FlutterActivity() {
             val tag: Tag? = intent.getParcelableExtra(NfcAdapter.EXTRA_TAG)
             tag?.let {
                 val tagId = it.id.joinToString("") { byte -> "%02X".format(byte) }
-                Log.d(TAG, "NFC tag scanned: $tagId")
 
                 // Check if tag has existing data and is writable
                 val tagInfo = checkNfcTagInfo(it)
@@ -190,7 +178,6 @@ class MainActivity : FlutterActivity() {
                     methodChannel?.invokeMethod("onNfcTagScanned", tagData)
                 } else {
                     // Flutter not ready yet, store for later
-                    Log.d(TAG, "Storing pending NFC tag: $tagId")
                     pendingNfcTagId = tagId
                 }
             }
@@ -241,27 +228,19 @@ class MainActivity : FlutterActivity() {
         return enabledServices.contains(serviceName)
     }
 
-    private fun hasUsageStatsPermission(): Boolean {
-        val appOps = getSystemService(APP_OPS_SERVICE) as android.app.AppOpsManager
-        val mode = appOps.checkOpNoThrow(
-            android.app.AppOpsManager.OPSTR_GET_USAGE_STATS,
-            android.os.Process.myUid(),
-            packageName
-        )
-        return mode == android.app.AppOpsManager.MODE_ALLOWED
-    }
-
     private fun getInstalledApps(): List<Map<String, Any?>> {
         val pm = packageManager
         val apps = mutableListOf<Map<String, Any?>>()
 
         val packages = pm.getInstalledApplications(PackageManager.GET_META_DATA)
 
+        val homePackage = AppBlockerService.defaultHomePackage(this)
         for (appInfo in packages) {
             // Only include apps that can be launched (have a launch intent)
             if (pm.getLaunchIntentForPackage(appInfo.packageName) == null) continue
             // Skip our own app
-            if (appInfo.packageName == packageName) continue
+            if (appInfo.packageName == packageName || appInfo.packageName == homePackage ||
+                appInfo.packageName == "com.android.systemui") continue
 
             val appName = pm.getApplicationLabel(appInfo).toString()
             val iconBase64 = try {

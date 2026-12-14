@@ -112,16 +112,13 @@ class LockScreenActivity : Activity() {
         layout.addView(goBackButton)
 
         setContentView(layout)
-
-        // Start timer update
-        startTimerUpdate()
     }
 
     private fun startTimerUpdate() {
         timerRunnable = object : Runnable {
             override fun run() {
                 updateTimerDisplay()
-                handler.postDelayed(this, 1000)
+                if (!isFinishing) handler.postDelayed(this, 1000)
             }
         }
         handler.post(timerRunnable!!)
@@ -135,16 +132,16 @@ class LockScreenActivity : Activity() {
     private fun updateTimerDisplay() {
         val remainingMillis = AppBlockerService.getRemainingTimeMillis(this)
 
-        if (remainingMillis == null) {
+        val blocking = AppBlockerService.isBlockingEnabled(this)
+        if (blocking && remainingMillis == null) {
             timerTextView?.visibility = View.GONE
             return
         }
 
-        if (remainingMillis <= 0) {
+        if (!blocking || remainingMillis == 0L) {
             // Timer expired
             timerTextView?.visibility = View.GONE
             AppBlockerService.setBlockingEnabled(this, false)
-            AppBlockerService.setBlockingEndTime(this, null)
 
             Toast.makeText(
                 this,
@@ -163,7 +160,7 @@ class LockScreenActivity : Activity() {
         }
 
         timerTextView?.visibility = View.VISIBLE
-        timerTextView?.text = "Remaining: ${formatDuration(remainingMillis)}"
+        timerTextView?.text = "Remaining: ${formatDuration(remainingMillis ?: return)}"
     }
 
     private fun formatDuration(millis: Long): String {
@@ -290,7 +287,6 @@ class LockScreenActivity : Activity() {
             // Correct tag! Disable blocking entirely (not just session unlock)
             AppBlockerService.setBlockingEnabled(this, false)
             AppBlockerService.setSessionUnlocked(this, true)
-            AppBlockerService.setBlockingEndTime(this, null) // Clear timer
 
             Toast.makeText(
                 this,

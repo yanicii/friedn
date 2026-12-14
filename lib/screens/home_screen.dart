@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import '../models/app_info.dart';
 import '../providers/app_state_provider.dart';
@@ -14,10 +15,7 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
-  bool _isWaitingForNfc = false;
-  bool _pendingBlockingState = false;
-  Duration? _pendingTimerDuration;
-  bool _isTimerActivation = false;
+  BuildContext? _scanDialogContext;
 
   @override
   void initState() {
@@ -39,10 +37,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   void _setupNfcCallback() {
     NativeService.setNfcTagScannedCallback((tagInfo) {
-      if (_isWaitingForNfc) {
-        _verifyNfcAndToggle(tagInfo.tagId);
-      } else {
-        // Handle NFC tag scanned when not explicitly waiting (e.g., app opened via NFC)
+      final dialog = _scanDialogContext;
+      if (dialog != null && dialog.mounted && ModalRoute.of(dialog)?.isCurrent == true) {
+        Navigator.of(dialog).pop(tagInfo.tagId);
+      } else if (dialog == null && ModalRoute.of(context)?.isCurrent == true) {
         _handleNfcTagFromLaunch(tagInfo.tagId);
       }
     });
@@ -51,51 +49,37 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Future<void> _checkPendingNfcTag() async {
     // Wait for provider to finish loading
     final provider = context.read<AppStateProvider>();
-    while (provider.isLoading) {
+    while (mounted && provider.isLoading) {
       await Future.delayed(const Duration(milliseconds: 100));
     }
 
+    if (!mounted) return;
     final pendingTagId = await NativeService.getPendingNfcTagId();
-    if (pendingTagId != null) {
+    if (mounted && pendingTagId != null) {
       _handleNfcTagFromLaunch(pendingTagId);
     }
   }
 
-  void _handleNfcTagFromLaunch(String scannedTagId) {
+  Future<void> _handleNfcTagFromLaunch(String scannedTagId) async {
     final provider = context.read<AppStateProvider>();
-    final registeredTagId = provider.registeredTagId;
-    final isBlocking = provider.isBlockingEnabled;
-
-    // Only handle if blocking is enabled and tag matches
-    if (isBlocking && registeredTagId != null && scannedTagId == registeredTagId) {
-      provider.setBlockingEnabled(false);
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('friedn is disabled'),
-          backgroundColor: Colors.green,
-        ),
-      );
-    }
+    if (provider.isLoading || provider.registeredTagId != scannedTagId) return;
+    final enable = !provider.isBlockingEnabled;
+    if (enable && !provider.isSetupComplete) return;
+    await provider.setBlockingEnabled(enable);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text(enable ? 'friedn is enabled' : 'friedn is disabled'),
+      backgroundColor: Colors.green,
+    ));
   }
 
-  Future<void> _verifyNfcAndToggle(String scannedTagId) async {
+  Future<void> _verifyNfcAndToggle(String scannedTagId, bool enableBlocking, Duration? timerDuration) async {
     final provider = context.read<AppStateProvider>();
     final registeredTagId = provider.registeredTagId;
-
-    final isTimerMode = _isTimerActivation;
-    final timerDuration = _pendingTimerDuration;
-
-    setState(() {
-      _isWaitingForNfc = false;
-      _isTimerActivation = false;
-      _pendingTimerDuration = null;
-    });
-
-    Navigator.of(context).pop(); // Close the dialog
 
     if (registeredTagId != null && scannedTagId == registeredTagId) {
       // Correct tag!
-      if (isTimerMode && timerDuration != null) {
+      if (timerDuration != null) {
         // Start blocking with timer
         await provider.setBlockingWithTimer(timerDuration);
         if (!mounted) return;
@@ -107,11 +91,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         );
       } else {
         // Toggle blocking normally
-        await provider.setBlockingEnabled(_pendingBlockingState);
+        await provider.setBlockingEnabled(enableBlocking);
         if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(_pendingBlockingState
+            content: Text(enableBlocking
                 ? 'friedn is enabled'
                 : 'friedn is disabled'),
             backgroundColor: Colors.green,
@@ -143,6 +127,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
     return Scaffold(
       appBar: AppBar(
+        actions: [
+          IconButton(
+            tooltip: 'Privacy policy',
+            icon: const Icon(Icons.privacy_tip_outlined),
+            onPressed: _showPrivacyPolicy,
+          ),
+        ],
         title: Center(
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
@@ -247,6 +238,56 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     );
   }
 
+  Future<void> _showPrivacyPolicy() async {
+    final policy = await rootBundle.loadString('docs/PRIVACY.md');
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Privacy policy'),
+        scrollable: true,
+        content: SelectableText(
+          policy.split('\n').skip(2).join('\n').replaceAll(RegExp(r'^## ', multiLine: true), ''),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _explainAccessibilityAccess(AppStateProvider provider) async {
+    final accepted = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Allow accessibility access?'),
+        content: const Text(
+          'friedn uses Android Accessibility to identify which app comes to '
+          'the foreground. During a focus session it checks that app against '
+          'your block list and shows a lock screen when needed. friedn does '
+          'not read screen contents or send this information off your device. '
+          'You can turn the service off in Android Settings at any time.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Agree and open settings'),
+          ),
+        ],
+      ),
+    );
+    if (accepted == true && mounted) {
+      await provider.openAccessibilitySettings();
+    }
+  }
+
   Widget _buildSetupSection(AppStateProvider provider) {
     final isComplete = provider.isSetupComplete;
     final theme = Theme.of(context);
@@ -279,7 +320,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               icon: Icons.nfc,
               title: 'NFC Tag',
               subtitle: provider.registeredTagId != null
-                  ? 'Tag registered: ${provider.registeredTagId!.substring(0, 8)}...'
+                  ? 'Tag registered'
                   : 'No tag registered',
               isComplete: provider.registeredTagId != null,
               onTap: () => _navigateToNfcSetup(),
@@ -292,7 +333,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   ? 'Enabled'
                   : 'Required to detect app launches',
               isComplete: provider.isAccessibilityEnabled,
-              onTap: () => provider.openAccessibilitySettings(),
+              onTap: () => _explainAccessibilityAccess(provider),
             ),
             Divider(color: theme.dividerColor),
             _buildSetupItem(
@@ -826,8 +867,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               onPressed: (selectedHours > 0 || selectedMinutes > 0)
                   ? () {
                       Navigator.of(dialogContext).pop();
-                      _startTimerWithNfcVerification(
-                        Duration(hours: selectedHours, minutes: selectedMinutes),
+                      _showNfcScanDialog(true,
+                        duration: Duration(hours: selectedHours, minutes: selectedMinutes),
                       );
                     }
                   : null,
@@ -839,147 +880,70 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     );
   }
 
-  void _startTimerWithNfcVerification(Duration duration) {
-    _pendingTimerDuration = duration;
-    setState(() {
-      _isWaitingForNfc = true;
-      _isTimerActivation = true;
-    });
-
+  Future<void> _showNfcScanDialog(bool enableBlocking, {Duration? duration}) async {
     final theme = Theme.of(context);
-
-    showDialog(
+    final tag = await showDialog<String>(
       context: context,
       barrierDismissible: false,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Enable Timer Blocking'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            SizedBox(
-              width: 64,
-              height: 64,
-              child: Stack(
-                alignment: Alignment.center,
-                children: [
-                  CircularProgressIndicator(
-                    color: theme.colorScheme.primary,
-                    strokeWidth: 3,
-                  ),
-                  Image.asset(
-                    theme.brightness == Brightness.dark
-                        ? 'assets/friedn-logo-v2-white.png'
-                        : 'assets/friedn-logo-v2-black.png',
-                    width: 32,
-                    height: 32,
-                  ),
-                ],
+      builder: (dialogContext) {
+        _scanDialogContext = dialogContext;
+        return AlertDialog(
+          title: Text(duration != null ? 'Enable Timer Blocking' :
+              enableBlocking ? 'Enable Blocking' : 'Disable Blocking'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              SizedBox(
+                width: 64,
+                height: 64,
+                child: Stack(
+                  alignment: Alignment.center,
+                  children: [
+                    CircularProgressIndicator(
+                      color: theme.colorScheme.primary,
+                      strokeWidth: 3,
+                    ),
+                    Image.asset(
+                      theme.brightness == Brightness.dark
+                          ? 'assets/friedn-logo-v2-white.png'
+                          : 'assets/friedn-logo-v2-black.png',
+                      width: 32,
+                      height: 32,
+                    ),
+                  ],
+                ),
               ),
-            ),
-            const SizedBox(height: 16),
-            Text(
-              'Scan your NFC tag to start ${_formatDuration(duration)} timer',
-              textAlign: TextAlign.center,
-              style: theme.textTheme.bodyMedium?.copyWith(
-                color: theme.textTheme.bodyMedium?.color?.withValues(alpha: 0.7),
+              const SizedBox(height: 16),
+              Text(
+                duration != null ? 'Scan your NFC tag to start ${_formatDuration(duration)} timer' : 'Scan your NFC tag to ${enableBlocking ? 'enable' : 'disable'} blocking',
+                textAlign: TextAlign.center,
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  color: theme.textTheme.bodyMedium?.color?.withValues(alpha: 0.7),
+                ),
               ),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              'Hold your tag near the back of your phone',
-              textAlign: TextAlign.center,
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: theme.textTheme.bodySmall?.color?.withValues(alpha: 0.5),
+              const SizedBox(height: 8),
+              Text(
+                'Hold your tag near the back of your phone',
+                textAlign: TextAlign.center,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.textTheme.bodySmall?.color?.withValues(alpha: 0.5),
+                ),
               ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Cancel'),
             ),
           ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () {
-              setState(() {
-                _isWaitingForNfc = false;
-                _isTimerActivation = false;
-                _pendingTimerDuration = null;
-              });
-              Navigator.of(dialogContext).pop();
-            },
-            child: const Text('Cancel'),
-          ),
-        ],
-      ),
+        );
+      },
     );
-  }
-
-  void _showNfcScanDialog(bool enableBlocking) {
-    _pendingBlockingState = enableBlocking;
-    setState(() {
-      _isWaitingForNfc = true;
-    });
-
-    final theme = Theme.of(context);
-
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (dialogContext) => AlertDialog(
-        title: Text(
-          enableBlocking ? 'Enable Blocking' : 'Disable Blocking',
-        ),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            SizedBox(
-              width: 64,
-              height: 64,
-              child: Stack(
-                alignment: Alignment.center,
-                children: [
-                  CircularProgressIndicator(
-                    color: theme.colorScheme.primary,
-                    strokeWidth: 3,
-                  ),
-                  Image.asset(
-                    theme.brightness == Brightness.dark
-                        ? 'assets/friedn-logo-v2-white.png'
-                        : 'assets/friedn-logo-v2-black.png',
-                    width: 32,
-                    height: 32,
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 16),
-            Text(
-              'Scan your NFC tag to ${enableBlocking ? 'enable' : 'disable'} blocking',
-              textAlign: TextAlign.center,
-              style: theme.textTheme.bodyMedium?.copyWith(
-                color: theme.textTheme.bodyMedium?.color?.withValues(alpha: 0.7),
-              ),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              'Hold your tag near the back of your phone',
-              textAlign: TextAlign.center,
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: theme.textTheme.bodySmall?.color?.withValues(alpha: 0.5),
-              ),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () {
-              setState(() {
-                _isWaitingForNfc = false;
-              });
-              Navigator.of(dialogContext).pop();
-            },
-            child: const Text('Cancel'),
-          ),
-        ],
-      ),
-    );
+    _scanDialogContext = null;
+    if (mounted && tag != null) {
+      await _verifyNfcAndToggle(tag, enableBlocking, duration);
+    }
   }
 
   Widget _buildBlockedAppsSection(AppStateProvider provider) {

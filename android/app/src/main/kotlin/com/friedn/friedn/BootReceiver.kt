@@ -17,9 +17,6 @@ class BootReceiver : BroadcastReceiver() {
             // Always disable blocking on boot
             AppBlockerService.setBlockingEnabled(context, false)
             AppBlockerService.setSessionUnlocked(context, false)
-
-            // Start the foreground service to keep the app running
-            BlockingForegroundService.start(context)
         }
     }
 }

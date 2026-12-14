@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/blocking_session.dart';
 
@@ -65,6 +66,18 @@ class StorageService {
     await _prefs.setString(_keyBlockingSessions, BlockingSession.encodeList(sessions));
   }
 
+  static Map<String, int> getAppStartTimes(int sessionStart) {
+    final raw = _prefs.getString('active_app_starts');
+    if (raw == null) return {};
+    final record = jsonDecode(raw) as Map;
+    if (record['session'] != sessionStart) return {};
+    return Map<String, int>.from(record['apps'] as Map);
+  }
+
+  static Future<void> setAppStartTimes(int sessionStart, Map<String, int> starts) async {
+    await _prefs.setString('active_app_starts', jsonEncode({'session': sessionStart, 'apps': starts}));
+  }
+
   static int? getCurrentSessionStart() {
     final value = _prefs.getInt(_keyCurrentSessionStart);
     return value == 0 ? null : value;
@@ -73,6 +86,7 @@ class StorageService {
   static Future<void> setCurrentSessionStart(int? startTimeMillis) async {
     if (startTimeMillis == null) {
       await _prefs.remove(_keyCurrentSessionStart);
+      await _prefs.remove('active_app_starts');
     } else {
       await _prefs.setInt(_keyCurrentSessionStart, startTimeMillis);
     }

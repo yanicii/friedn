@@ -23,11 +23,9 @@ class NativeService {
         final hasData = call.arguments['hasData'] as bool? ?? false;
         final isWritable = call.arguments['isWritable'] as bool? ?? true;
         if (tagId != null && _onNfcTagScanned != null) {
-          _onNfcTagScanned!(NfcTagInfo(
-            tagId: tagId,
-            hasData: hasData,
-            isWritable: isWritable,
-          ));
+          _onNfcTagScanned!(
+            NfcTagInfo(tagId: tagId, hasData: hasData, isWritable: isWritable),
+          );
         }
       }
     });
@@ -59,7 +57,8 @@ class NativeService {
 
   static Future<bool> isAccessibilityServiceEnabled() async {
     try {
-      return await _channel.invokeMethod('isAccessibilityServiceEnabled') ?? false;
+      return await _channel.invokeMethod('isAccessibilityServiceEnabled') ??
+          false;
     } catch (e) {
       return false;
     }
@@ -81,32 +80,27 @@ class NativeService {
     await _channel.invokeMethod('requestOverlayPermission');
   }
 
-  static Future<bool> hasUsageStatsPermission() async {
-    try {
-      return await _channel.invokeMethod('hasUsageStatsPermission') ?? false;
-    } catch (e) {
-      return false;
-    }
-  }
-
-  static Future<void> requestUsageStatsPermission() async {
-    await _channel.invokeMethod('requestUsageStatsPermission');
-  }
-
   static Future<void> setBlockedApps(List<String> apps) async {
     await _channel.invokeMethod('setBlockedApps', {'apps': apps});
   }
 
-  static Future<void> setBlockingEnabled(bool enabled) async {
-    await _channel.invokeMethod('setBlockingEnabled', {'enabled': enabled});
+  static Future<void> setBlockingEnabled(bool enabled, {int? endTime}) async {
+    await _channel.invokeMethod('setBlockingEnabled', {
+      'enabled': enabled,
+      'endTime': endTime,
+    });
   }
 
-  static Future<bool> isBlockingEnabled() async {
-    try {
-      return await _channel.invokeMethod('isBlockingEnabled') ?? false;
-    } catch (e) {
-      return false;
-    }
+  static Future<({bool enabled, int? endTime, int? stoppedAt})>
+  getBlockingState() async {
+    final state = (await _channel.invokeMapMethod<String, dynamic>(
+      'getBlockingState',
+    ))!;
+    return (
+      enabled: state['enabled'] as bool,
+      endTime: state['endTime'] as int?,
+      stoppedAt: state['stoppedAt'] as int?,
+    );
   }
 
   static Future<void> setRegisteredNfcTagId(String? tagId) async {
@@ -134,19 +128,6 @@ class NativeService {
   static Future<String?> getPendingNfcTagId() async {
     try {
       return await _channel.invokeMethod('getPendingNfcTagId');
-    } catch (e) {
-      return null;
-    }
-  }
-
-  static Future<void> setBlockingEndTime(int? endTimeMillis) async {
-    await _channel.invokeMethod('setBlockingEndTime', {'endTime': endTimeMillis});
-  }
-
-  static Future<int?> getBlockingEndTime() async {
-    try {
-      final result = await _channel.invokeMethod('getBlockingEndTime');
-      return result as int?;
     } catch (e) {
       return null;
     }

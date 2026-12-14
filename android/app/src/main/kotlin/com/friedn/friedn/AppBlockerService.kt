@@ -17,6 +17,7 @@ class AppBlockerService : AccessibilityService() {
         private const val KEY_BLOCKING_ENABLED = "blocking_enabled"
         private const val KEY_REGISTERED_NFC_TAG = "registered_nfc_tag"
         private const val KEY_SESSION_UNLOCKED = "session_unlocked"
+        private const val KEY_STOPPED_AT = "session_stopped_at"
         private const val KEY_BLOCKING_END_TIME = "blocking_end_time"
 
         private var instance: AppBlockerService? = null
@@ -24,7 +25,6 @@ class AppBlockerService : AccessibilityService() {
         private var lastBlockedPackage: String? = null
 
         fun setBlockedApps(context: Context, apps: Set<String>) {
-            Log.d(TAG, "Setting blocked apps: $apps")
             getPrefs(context).edit().putStringSet(KEY_BLOCKED_APPS, apps).apply()
         }
 
@@ -32,12 +32,30 @@ class AppBlockerService : AccessibilityService() {
             return getPrefs(context).getStringSet(KEY_BLOCKED_APPS, emptySet()) ?: emptySet()
         }
 
-        fun setBlockingEnabled(context: Context, enabled: Boolean) {
+        fun setBlockingEnabled(context: Context, enabled: Boolean, deadline: Long? = null) {
             Log.d(TAG, "Setting blocking enabled: $enabled")
-            getPrefs(context).edit().putBoolean(KEY_BLOCKING_ENABLED, enabled).apply()
+            val prefs = getPrefs(context)
+            val edit = prefs.edit().putBoolean(KEY_BLOCKING_ENABLED, enabled)
             if (enabled) {
-                setSessionUnlocked(context, false)
+                if (deadline == null) edit.remove(KEY_BLOCKING_END_TIME)
+                else edit.putLong(KEY_BLOCKING_END_TIME, deadline)
+                edit.remove(KEY_STOPPED_AT).putBoolean(KEY_SESSION_UNLOCKED, false)
+            } else {
+                if (isBlockingEnabled(context)) {
+                    val now = System.currentTimeMillis()
+                    edit.putLong(KEY_STOPPED_AT, minOf(now, getBlockingEndTime(context) ?: now))
+                }
+                edit.remove(KEY_BLOCKING_END_TIME)
             }
+            edit.apply()
+        }
+
+        fun getStoppedAt(context: Context): Long? =
+            getPrefs(context).getLong(KEY_STOPPED_AT, 0).takeIf { it > 0 }
+
+        fun defaultHomePackage(context: Context): String? {
+            val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+            return home.resolveActivity(context.packageManager)?.packageName
         }
 
         fun isBlockingEnabled(context: Context): Boolean {
@@ -61,15 +79,6 @@ class AppBlockerService : AccessibilityService() {
             return getPrefs(context).getBoolean(KEY_SESSION_UNLOCKED, false)
         }
 
-        fun setBlockingEndTime(context: Context, endTimeMillis: Long?) {
-            Log.d(TAG, "Setting blocking end time: $endTimeMillis")
-            if (endTimeMillis == null) {
-                getPrefs(context).edit().remove(KEY_BLOCKING_END_TIME).apply()
-            } else {
-                getPrefs(context).edit().putLong(KEY_BLOCKING_END_TIME, endTimeMillis).apply()
-            }
-        }
-
         fun getBlockingEndTime(context: Context): Long? {
             val value = getPrefs(context).getLong(KEY_BLOCKING_END_TIME, 0)
             return if (value == 0L) null else value
@@ -83,7 +92,7 @@ class AppBlockerService : AccessibilityService() {
         fun getRemainingTimeMillis(context: Context): Long? {
             val endTime = getBlockingEndTime(context) ?: return null
             val remaining = endTime - System.currentTimeMillis()
-            return if (remaining > 0) remaining else null
+            return remaining.coerceAtLeast(0L)
         }
 
         private fun getPrefs(context: Context): SharedPreferences {
@@ -113,18 +122,9 @@ class AppBlockerService : AccessibilityService() {
 
         val packageName = event.packageName?.toString() ?: return
 
-        Log.d(TAG, "Window changed to: $packageName")
 
         // Don't block our own app, system UI, or launchers
-        if (packageName == this.packageName ||
-            packageName == "com.android.systemui" ||
-            packageName.contains("launcher") ||
-            packageName.contains("home") ||
-            packageName == "com.google.android.apps.nexuslauncher" ||
-            packageName == "com.android.launcher3"
-        ) {
-            return
-        }
+        if (packageName == this.packageName || packageName == "com.android.systemui") return
 
         // Check if blocking is enabled
         if (!isBlockingEnabled(this)) {
@@ -136,7 +136,6 @@ class AppBlockerService : AccessibilityService() {
         if (isTimerExpired(this)) {
             Log.d(TAG, "Timer has expired, disabling blocking")
             setBlockingEnabled(this, false)
-            setBlockingEndTime(this, null)
             return
         }
 
@@ -148,26 +147,22 @@ class AppBlockerService : AccessibilityService() {
 
         // Check if this app is in the blocked list
         val blockedApps = getBlockedApps(this)
-        Log.d(TAG, "Blocked apps: $blockedApps")
 
-        if (blockedApps.contains(packageName)) {
+        if (packageName in blockedApps && packageName != defaultHomePackage(this)) {
             // Debounce to prevent multiple lock screens
             val currentTime = System.currentTimeMillis()
             if (packageName == lastBlockedPackage && currentTime - lastBlockedTime < 1000) {
-                Log.d(TAG, "Debouncing block for: $packageName")
                 return
             }
 
             lastBlockedPackage = packageName
             lastBlockedTime = currentTime
 
-            Log.d(TAG, "BLOCKING APP: $packageName")
             showLockScreen(packageName)
         }
     }
 
     private fun showLockScreen(blockedPackage: String) {
-        Log.d(TAG, "Showing lock screen for: $blockedPackage")
         val intent = Intent(this, LockScreenActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
